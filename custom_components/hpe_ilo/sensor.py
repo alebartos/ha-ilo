@@ -106,20 +106,14 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: IloConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
     coordinator = entry.runtime_data
-    data = coordinator.data
     added: set[tuple[str, str]] = set()
-    entities: list[SensorEntity] = [
-        IloSystemSensor(coordinator, desc)
-        for desc in SYSTEM_SENSORS
-        if desc.value_fn(data) is not None or desc.key in ("power", "health")
-    ]
-    entities.extend(_new_measurements(coordinator, added))
-    async_add_entities(entities)
+    async_add_entities(_new_sensors(coordinator, added))
 
-    # Con il server in avvio (POST) o spento l'iLO non riporta alcune letture (temperature,
-    # unità logiche): le entità si aggiungono quando compaiono, senza ricaricare l'integrazione.
+    # La prima lettura parte in background (dati vuoti al setup) e con il server in avvio (POST)
+    # o spento l'iLO non riporta alcune letture (temperature, unità logiche): le entità si
+    # aggiungono quando compaiono, senza ricaricare l'integrazione.
     def _add_new() -> None:
-        if new := _new_measurements(coordinator, added):
+        if new := _new_sensors(coordinator, added):
             async_add_entities(new)
 
     entry.async_on_unload(coordinator.async_add_listener(_add_new))
@@ -128,9 +122,15 @@ async def async_setup_entry(
 MEASUREMENT_GROUPS = ("temperatures", "voltages", "fans", "power_supplies", "logical_drives")
 
 
-def _new_measurements(coordinator: IloCoordinator, added: set[tuple[str, str]]) -> list[SensorEntity]:
+def _new_sensors(coordinator: IloCoordinator, added: set[tuple[str, str]]) -> list[SensorEntity]:
     """Sensori per le letture non ancora viste; segna in `added` quelle create."""
     new: list[SensorEntity] = []
+    for desc in SYSTEM_SENSORS:
+        if ("system", desc.key) not in added and (
+            desc.value_fn(coordinator.data) is not None or desc.key in ("power", "health")
+        ):
+            added.add(("system", desc.key))
+            new.append(IloSystemSensor(coordinator, desc))
     for group in MEASUREMENT_GROUPS:
         for key in getattr(coordinator.data, group):
             if (group, key) not in added:

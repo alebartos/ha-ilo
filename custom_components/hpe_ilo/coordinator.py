@@ -41,10 +41,16 @@ class IloCoordinator(DataUpdateCoordinator[IloData]):
         )
         self.client = client
         self._follow_up: asyncio.Task | None = None
+        # dati vuoti e entità non disponibili finché la prima lettura in background non finisce
+        self.data = IloData()
+        self.last_update_success = False
+        self.fetched = False
 
     async def _async_update_data(self) -> IloData:
         try:
-            return await self.client.async_fetch()
+            data = await self.client.async_fetch()
+            self.fetched = True
+            return data
         except IloAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except IloError as err:

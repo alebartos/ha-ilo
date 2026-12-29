@@ -58,10 +58,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: IloConfigEntry) -> bool:
     protocol = entry.data[CONF_PROTOCOL]
     interval = entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL[protocol])
     coordinator = IloCoordinator(hass, entry, create_client(hass, entry.data), interval)
-    await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload))
+    # Prima lettura in background: l'iLO risponde in ~15 s e non deve rallentare l'avvio di HA.
+    # Se fallisce le entità restano non disponibili e il coordinator riprova all'intervallo.
+    entry.async_create_background_task(hass, coordinator.async_refresh(), f"{DOMAIN}_first_refresh")
     return True
 
 
