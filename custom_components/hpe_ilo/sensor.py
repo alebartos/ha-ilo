@@ -107,20 +107,36 @@ async def async_setup_entry(
 ) -> None:
     coordinator = entry.runtime_data
     data = coordinator.data
+    added: set[tuple[str, str]] = set()
     entities: list[SensorEntity] = [
         IloSystemSensor(coordinator, desc)
         for desc in SYSTEM_SENSORS
         if desc.value_fn(data) is not None or desc.key in ("power", "health")
     ]
-    for key in data.temperatures:
-        entities.append(IloMeasurementSensor(coordinator, "temperatures", key))
-    for key in data.voltages:
-        entities.append(IloMeasurementSensor(coordinator, "voltages", key))
-    for key in data.fans:
-        entities.append(IloMeasurementSensor(coordinator, "fans", key))
-    for key in data.power_supplies:
-        entities.append(IloMeasurementSensor(coordinator, "power_supplies", key))
+    entities.extend(_new_measurements(coordinator, added))
     async_add_entities(entities)
+
+    # Con il server in avvio (POST) o spento l'iLO non riporta alcune letture (temperature,
+    # unità logiche): le entità si aggiungono quando compaiono, senza ricaricare l'integrazione.
+    def _add_new() -> None:
+        if new := _new_measurements(coordinator, added):
+            async_add_entities(new)
+
+    entry.async_on_unload(coordinator.async_add_listener(_add_new))
+
+
+MEASUREMENT_GROUPS = ("temperatures", "voltages", "fans", "power_supplies", "logical_drives")
+
+
+def _new_measurements(coordinator: IloCoordinator, added: set[tuple[str, str]]) -> list[SensorEntity]:
+    """Sensori per le letture non ancora viste; segna in `added` quelle create."""
+    new: list[SensorEntity] = []
+    for group in MEASUREMENT_GROUPS:
+        for key in getattr(coordinator.data, group):
+            if (group, key) not in added:
+                added.add((group, key))
+                new.append(IloMeasurementSensor(coordinator, group, key))
+    return new
 
 
 class IloSystemSensor(IloEntity, SensorEntity):
@@ -156,6 +172,12 @@ class IloMeasurementSensor(IloEntity, SensorEntity):
             self._attr_device_class = SensorDeviceClass.VOLTAGE
             self._attr_native_unit_of_measurement = UnitOfElectricPotential.VOLT
             self._attr_entity_category = EntityCategory.DIAGNOSTIC
+        elif group == "logical_drives":
+            self._attr_name = meas.name
+            self._attr_icon = "mdi:harddisk"
+            self._attr_device_class = SensorDeviceClass.ENUM
+            self._attr_options = [HEALTH_OK, "warning", "critical"]
+            self._attr_state_class = None
         elif group == "fans":
             self._attr_name = meas.name.replace("Fan Block", "Ventola").replace("Fan", "Ventola")
             self._attr_native_unit_of_measurement = PERCENTAGE
@@ -181,7 +203,11 @@ class IloMeasurementSensor(IloEntity, SensorEntity):
     @property
     def native_value(self) -> Any:
         meas = self._measurement
-        return meas.value if meas else None
+        if meas is None:
+            return None
+        if self._group == "logical_drives" and meas.value not in (HEALTH_OK, "warning", "critical"):
+            return None
+        return meas.value
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:

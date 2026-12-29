@@ -81,6 +81,9 @@ class IloData:
     power_supplies: dict[str, Measurement] = field(default_factory=dict)
     # slot PCIe (Redfish iLO 4/5): {slot, in_use, length, lanes, device}
     pci_slots: list[dict[str, Any]] = field(default_factory=list)
+    # unità logiche Smart Array (Redfish iLO 4/5); value = salute peggiore tra
+    # controller, unità logica e dischi del controller
+    logical_drives: dict[str, Measurement] = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------- utilità
@@ -240,6 +243,64 @@ def parse_redfish(
     return data
 
 
+def _link(obj: dict[str, Any], name: str) -> str | None:
+    """Percorso di un link Redfish: iLO 4 usa links/href, iLO 5 Links/@odata.id."""
+    links = obj.get("Links") or obj.get("links") or {}
+    target = links.get(name) if isinstance(links, dict) else None
+    if not isinstance(target, dict):
+        return None
+    return target.get("@odata.id") or target.get("href")
+
+
+def parse_smart_storage(controllers: list[dict[str, Any]]) -> dict[str, Measurement]:
+    """Unità logiche Smart Array. Ogni controller: dict Redfish + chiavi
+    "_logical" e "_disks" con le unità logiche e i dischi già letti."""
+    result: dict[str, Measurement] = {}
+    for ctrl in controllers:
+        model = re.sub(r"^Smart Array\s+|\s+Controller$", "", _strip(ctrl.get("Model")) or "Smart Array")
+        ctrl_health = normalize_health((ctrl.get("Status") or {}).get("Health"))
+        disks = [
+            {
+                "posizione": _strip(d.get("Location")),
+                "modello": _strip(d.get("Model")),
+                "capacita_gb": d.get("CapacityGB"),
+                "salute": normalize_health((d.get("Status") or {}).get("Health")),
+                "motivi": [r for r in d.get("DiskDriveStatusReasons") or [] if r != "None"],
+            }
+            for d in ctrl["_disks"]
+        ]
+        logical = ctrl["_logical"]
+        for ld in logical:
+            ld_health = normalize_health((ld.get("Status") or {}).get("Health"))
+            number = ld.get("LogicalDriveNumber") or ld.get("Id")
+            raid = _strip(ld.get("Raid"))
+            name = f"RAID {raid} {model}" if raid else f"Unità logica {model}"
+            if len(logical) > 1:
+                name += f" LD {number}"
+            key = slugify(f"c{ctrl.get('Id')}_ld{number}")
+            result[key] = Measurement(
+                key=key,
+                name=name,
+                value=worst_health([ctrl_health, ld_health] + [d["salute"] for d in disks]),
+                health=ld_health,
+                primary=True,
+                extra={
+                    "raid": raid,
+                    "capacita_gib": round(ld["CapacityMiB"] / 1024, 1) if ld.get("CapacityMiB") else None,
+                    "unita_logica": number,
+                    "controller": model,
+                    "salute_controller": ctrl_health,
+                    "salute_unita_logica": ld_health,
+                    "dischi": [
+                        f"{d['posizione']} {d['modello']} {d['capacita_gb']} GB: {d['salute']}"
+                        + (f" ({', '.join(d['motivi'])})" if d["motivi"] else "")
+                        for d in disks
+                    ],
+                },
+            )
+    return result
+
+
 def _members(collection: Any) -> list[str]:
     """Percorsi dei membri di una collezione Redfish."""
     members = (collection or {}).get("Members") if isinstance(collection, dict) else None
@@ -261,6 +322,8 @@ class RedfishClient:
         self._password = password
         self._pci: list[dict[str, Any]] = []
         self._pci_time = 0.0
+        self._storage: dict[str, Measurement] = {}
+        self._storage_time = 0.0
 
     async def _request(
         self, method: str, path: str, payload: dict[str, Any] | None = None
@@ -303,7 +366,34 @@ class RedfishClient:
         data = parse_redfish(system, thermal, power, manager)
         data.power_on_minutes = minutes
         data.pci_slots = await self._pci_slots()
+        data.logical_drives = await self._smart_storage(data.power_on)
         return data
+
+    async def _smart_storage(self, power_on: bool | None) -> dict[str, Measurement]:
+        """Unità logiche Smart Array, rilette ogni 5 minuti. A server spento i dati
+        (dall'agente AMS del sistema operativo) non sono affidabili: nessuna unità."""
+        if not power_on:
+            self._storage, self._storage_time = {}, 0.0
+            return {}
+        if self._storage_time and time.monotonic() - self._storage_time < 300:
+            return self._storage
+        self._storage_time = time.monotonic()
+        try:
+            root = await self._request("GET", "/redfish/v1/Systems/1/SmartStorage/")
+            path = _link(root, "ArrayControllers")
+            ctrl_paths = _members(await self._request("GET", path)) if path else []
+            controllers = []
+            for ctrl_path in ctrl_paths:
+                ctrl = await self._request("GET", ctrl_path)
+                for link, key in (("LogicalDrives", "_logical"), ("PhysicalDrives", "_disks")):
+                    sub = _link(ctrl, link)
+                    paths = _members(await self._request("GET", sub)) if sub else []
+                    ctrl[key] = list(await asyncio.gather(*(self._request("GET", p) for p in paths)))
+                controllers.append(ctrl)
+        except IloError:
+            return self._storage  # errore temporaneo: si tiene l'ultima lettura
+        self._storage = parse_smart_storage(controllers)
+        return self._storage
 
     async def _pci_slots(self) -> list[dict[str, Any]]:
         """Slot PCIe occupati/vuoti e tipo di scheda; cambiano solo a server spento,
